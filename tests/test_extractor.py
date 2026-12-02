@@ -169,3 +169,82 @@ def test_extract_notes_reports_macos_database_permission_denial(
 
     with pytest.raises(extractor.SourceAccessError, match="Full Disk Access"):
         extract_notes(tmp_path / "upnote.sqlite3")
+
+
+def test_extract_notes_reads_uncheckpointed_wal_snapshot(tmp_path: Path) -> None:
+    db_path = tmp_path / "wal.sqlite3"
+    writer = sqlite3.connect(db_path)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.executescript(
+        """
+        CREATE TABLE notebooks (id TEXT PRIMARY KEY, title TEXT NOT NULL, parent TEXT, deleted INTEGER DEFAULT 0);
+        CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, html TEXT NOT NULL, createdAt DOUBLE NOT NULL, updatedAt DOUBLE NOT NULL, tagLinks TEXT DEFAULT '[]', deleted INTEGER DEFAULT 0, trashed INTEGER DEFAULT 0);
+        CREATE TABLE organizers (id TEXT PRIMARY KEY, noteId TEXT NOT NULL, notebookId TEXT NOT NULL, deleted INTEGER DEFAULT 0);
+        CREATE TABLE tags (id TEXT PRIMARY KEY, title TEXT NOT NULL, deleted INTEGER DEFAULT 0);
+        """
+    )
+    writer.commit()
+    # Write a note in WAL mode without checkpointing and keep writer connection open
+    writer.execute(
+        "INSERT INTO notes (id, title, html, createdAt, updatedAt) VALUES ('n-wal', 'WAL Note', '<p>fresh</p>', 1700000000.0, 1700000100.0)"
+    )
+    writer.commit()
+
+    try:
+        result = extract_notes(db_path)
+    finally:
+        writer.close()
+
+    assert [note.source_id for note in result.notes] == ["n-wal"]
+    assert result.notes[0].title == "WAL Note"
+
+
+def test_extract_notes_orders_multiple_notebooks_deterministically_and_reads_files_table(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "multi.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE notebooks (id TEXT PRIMARY KEY, title TEXT NOT NULL, parent TEXT, deleted INTEGER DEFAULT 0);
+            CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, html TEXT NOT NULL, createdAt DOUBLE NOT NULL, updatedAt DOUBLE NOT NULL, tagLinks TEXT DEFAULT '[]', fileIds TEXT DEFAULT '[]', deleted INTEGER DEFAULT 0, trashed INTEGER DEFAULT 0);
+            CREATE TABLE organizers (id TEXT PRIMARY KEY, noteId TEXT NOT NULL, notebookId TEXT NOT NULL, deleted INTEGER DEFAULT 0);
+            CREATE TABLE files (id TEXT PRIMARY KEY, relativePath TEXT, deleted INTEGER DEFAULT 0);
+            """
+        )
+        conn.executemany(
+            "INSERT INTO notebooks (id, title) VALUES (?, ?)",
+            [("nb-b", "B"), ("nb-a", "A")],
+        )
+        conn.execute(
+            "INSERT INTO notes (id, title, html, createdAt, updatedAt, fileIds) VALUES ('n1', 'Multi', '<p>x</p>', 1.0, 2.0, '[\"f1\"]')"
+        )
+        conn.executemany(
+            "INSERT INTO organizers (id, noteId, notebookId) VALUES (?, ?, ?)",
+            [("o2", "n1", "nb-b"), ("o1", "n1", "nb-a")],
+        )
+        conn.execute(
+            "INSERT INTO files (id, relativePath) VALUES ('f1', 'files/doc.pdf')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    result = extract_notes(db_path)
+    assert result.notes[0].notebook_id == "nb-a"
+    assert result.notes[0].notebook_ids == ["nb-a", "nb-b"]
+    assert result.file_map == {"f1": "files/doc.pdf"}
+
+
+def test_extract_notes_raises_schema_error_when_required_tables_missing(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "empty.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE other (id TEXT)")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(extractor.SchemaError, match="missing required tables"):
+        extract_notes(db_path)

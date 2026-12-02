@@ -623,3 +623,197 @@ def test_run_verify_reports_missing_duplicate_and_mismatched_notes(
         "created-at",
         "updated-at",
     }
+
+
+def test_run_import_rejects_mismatched_account_and_prints_session_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from upnote_to_apple_notes.state import ImportState, save_state
+
+    export_root = tmp_path / "export"
+    export_root.mkdir()
+    state_path = tmp_path / "state.json"
+    save_state(state_path, ImportState(account_name="On My Mac"))
+
+    manifest = {
+        "notes": [
+            {
+                "source_id": "1",
+                "title": "Note 1",
+                "notebook_path": [],
+                "tags": [],
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-02T00:00:00Z",
+                "html_path": "notes/note-1.html",
+                "raw_path": "raw/note-1.json",
+                "fingerprint": "fp-1",
+                "provenance_marker": "upnote:1",
+            }
+        ]
+    }
+    monkeypatch.setattr(cli, "load_manifest", lambda path: manifest)
+    monkeypatch.setattr(
+        cli,
+        "run_jxa_import",
+        lambda script_path, payload: {
+            "notes": [{"source_id": "1", "status": "created"}]
+        },
+    )
+
+    mismatch_rc = cli.run_import(
+        export_root,
+        tmp_path / "import.js",
+        state_path,
+        "skip-existing",
+        account_name="alice@icloud.com",
+    )
+    assert mismatch_rc == 1
+    assert "belongs to account" in capsys.readouterr().err
+
+    ok_rc = cli.run_import(
+        export_root,
+        tmp_path / "import.js",
+        state_path,
+        "skip-existing",
+        account_name="On My Mac",
+    )
+    assert ok_rc == 0
+    assert "Session ID:" in capsys.readouterr().out
+
+
+def test_run_verify_accepts_prepended_title_whitespace_date_rounding_and_inline_images(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "note-1.html").write_text(
+        "<p>Line   one</p><p>Line two</p>", encoding="utf-8"
+    )
+    manifest = {
+        "notes": [
+            {
+                "source_id": "note-1",
+                "title": "My Title",
+                "notebook_path": ["Notes"],
+                "tags": ["#work"],
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-02T00:00:00Z",
+                "html_path": "notes/note-1.html",
+                "provenance_marker": "upnote:note-1",
+                "inline_image_paths": ["assets/images/pic.png"],
+                "attachment_paths": ["assets/files/doc.pdf"],
+            }
+        ]
+    }
+    monkeypatch.setattr(cli, "load_manifest", lambda path: manifest)
+    monkeypatch.setattr(
+        cli,
+        "run_jxa_import",
+        lambda script_path, payload: {
+            "notes": {
+                "upnote:note-1": [
+                    {
+                        "destination_id": "apple-1",
+                        "title": "My Title",
+                        "body": (
+                            "<h1>My Title</h1><div>Line one</div><div>Line two</div>"
+                            "<p>#work</p><p>UpNote source: upnote:note-1</p>"
+                        ),
+                        "folder_path": [],
+                        "default_folder_name": "Notes",
+                        "created_at": "2024-01-01T00:00:02.000Z",
+                        "updated_at": "2024-01-02T00:00:03.000Z",
+                        "attachment_names": ["image.png", "doc.pdf"],
+                    }
+                ]
+            }
+        },
+    )
+
+    report = cli.run_verify(tmp_path, tmp_path / "import.js", "iCloud")
+    assert report["ready"] is True
+    assert report["matched"] == 1
+
+
+def test_run_import_streaming_preserves_completed_notes_when_later_note_crashes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    export_root = tmp_path / "export"
+    export_root.mkdir()
+    state_path = tmp_path / "state.json"
+    manifest = {
+        "notes": [
+            {
+                "source_id": "n1",
+                "title": "One",
+                "notebook_path": [],
+                "tags": [],
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-02T00:00:00Z",
+                "html_path": "notes/n1.html",
+                "raw_path": "raw/n1.json",
+                "fingerprint": "fp1",
+                "provenance_marker": "upnote:n1",
+            },
+            {
+                "source_id": "n2",
+                "title": "Two",
+                "notebook_path": [],
+                "tags": [],
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-02T00:00:00Z",
+                "html_path": "notes/n2.html",
+                "raw_path": "raw/n2.json",
+                "fingerprint": "fp2",
+                "provenance_marker": "upnote:n2",
+            },
+        ]
+    }
+    monkeypatch.setattr(cli, "load_manifest", lambda path: manifest)
+
+    def fake_stream(script_path, payload, on_note_result, *, timeout_seconds=120.0):
+        on_note_result(
+            {
+                "source_id": "n1",
+                "status": "created",
+                "destination_id": "apple-n1",
+                "folder_path": [],
+            }
+        )
+        raise RuntimeError("osascript crashed mid-batch")
+
+    monkeypatch.setattr(cli, "run_jxa_import_stream", fake_stream)
+
+    rc = cli.run_import(
+        export_root,
+        tmp_path / "import.js",
+        state_path,
+        "skip-existing",
+        max_retries=0,
+    )
+
+    state = load_state(state_path)
+    assert rc == 1
+    assert state.notes["n1"].status == "created"
+    assert state.notes["n1"].destination_id == "apple-n1"
+    assert state.notes["n2"].status == "failed"
+    assert "osascript crashed" in (state.notes["n2"].error or "")
+
+
+def test_run_preflight_surfaces_manifest_warnings_without_blocking_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "n1.html").write_text("<p>ok</p>", encoding="utf-8")
+    manifest = {
+        "notes": [
+            {"source_id": "n1", "html_path": "notes/n1.html", "tags": []},
+        ],
+        "counts": {"notebooks": 1},
+        "assets": {"copied_files": 0},
+        "warnings": {"orphaned_notes": [{"source_id": "n1", "missing_notebook_id": "x"}]},
+    }
+    monkeypatch.setattr(cli, "load_manifest", lambda path: manifest)
+
+    report = cli.run_preflight(tmp_path)
+    assert report["ready"] is True
+    assert report["warnings"] == manifest["warnings"]

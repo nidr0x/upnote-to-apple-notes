@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
+import os
+import re
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -25,12 +31,41 @@ class NoteState:
 @dataclass
 class ImportState:
     notes: dict[str, NoteState] = field(default_factory=dict)
+    account_name: str | None = None
 
     def __post_init__(self) -> None:
         self.notes = {
             note_id: _coerce_note_state(note)
             for note_id, note in self.notes.items()
         }
+
+
+def state_path_for_account(export_root: Path, account_name: str | None) -> Path:
+    state_dir = export_root / "state"
+    if not account_name:
+        return state_dir / "import-state.json"
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", account_name.strip()).strip("-").lower()
+    if not slug:
+        slug = "account"
+    digest = hashlib.sha256(account_name.encode("utf-8")).hexdigest()[:8]
+    return state_dir / f"import-state-{slug[:40]}-{digest}.json"
+
+
+@contextmanager
+def state_lock(state_path: Path) -> Iterator[None]:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_suffix(f"{state_path.suffix}.lock")
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(
+                f"Another import process is already using {state_path}"
+            ) from error
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _coerce_note_state(note: NoteState | dict[str, object]) -> NoteState:
@@ -66,21 +101,26 @@ def load_state(path: Path) -> ImportState:
     if not path.exists():
         return ImportState()
 
-    payload = json.loads(path.read_text())
+    payload = json.loads(path.read_text(encoding="utf-8"))
     notes = payload.get("notes", {})
     if not isinstance(notes, dict):
         notes = {}
+    account_name = payload.get("account_name")
 
-    return ImportState(notes=notes)
+    return ImportState(
+        notes=notes,
+        account_name=str(account_name) if account_name is not None else None,
+    )
 
 
 def save_state(path: Path, state: ImportState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        {"notes": {note_id: asdict(note) for note_id, note in state.notes.items()}},
-        indent=2,
-        sort_keys=True,
-    )
+    body: dict[str, object] = {
+        "notes": {note_id: asdict(note) for note_id, note in state.notes.items()}
+    }
+    if state.account_name is not None:
+        body["account_name"] = state.account_name
+    payload = json.dumps(body, indent=2, sort_keys=True)
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -93,6 +133,8 @@ def save_state(path: Path, state: ImportState) -> None:
         ) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write(payload)
+            temporary.flush()
+            os.fsync(temporary.fileno())
         temporary_path.replace(path)
     finally:
         if temporary_path is not None:

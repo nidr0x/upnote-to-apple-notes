@@ -129,3 +129,104 @@ def test_jxa_failure_result_tracks_a_note_created_before_a_later_error() -> None
     assert "let created = null;" in script
     assert "partialResult.destination_id = String(created.id());" in script
     assert "partialResult.created_by_importer = true;" in script
+
+
+def test_run_jxa_import_raises_timeout_error_when_subprocess_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from upnote_to_apple_notes.apple_notes import JxaTimeoutError
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(JxaTimeoutError, match="timed out"):
+        run_jxa_import(
+            Path("import_notes.js"),
+            {"notes": []},
+            timeout_seconds=1.5,
+            max_retries=0,
+        )
+
+
+def test_run_jxa_import_retries_transient_error_with_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    calls = {"count": 0}
+    sleeps: list[float] = []
+
+    def fake_run(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return subprocess.CompletedProcess(
+                args=args[0],
+                returncode=1,
+                stdout="",
+                stderr="execution error: Notes got an error: AppleEvent timed out. (-1712)",
+            )
+        return subprocess.CompletedProcess(
+            args=args[0],
+            returncode=0,
+            stdout='{"notes": [{"source_id": "1", "status": "created"}]}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(time, "sleep", lambda sec: sleeps.append(sec))
+
+    result = run_jxa_import(
+        Path("import_notes.js"),
+        {"notes": []},
+        max_retries=2,
+    )
+
+    assert calls["count"] == 2
+    assert sleeps == [1.0]
+    assert result["notes"][0]["status"] == "created"
+
+
+def test_run_jxa_import_stream_invokes_callback_per_line_and_preserves_progress_on_crash(
+    tmp_path: Path,
+) -> None:
+    import sys
+    from upnote_to_apple_notes.apple_notes import run_jxa_import_stream
+
+    helper = tmp_path / "fake_stream.py"
+    helper.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "sys.stdin.read()",
+                'print(\'{"type":"note_result","note":{"source_id":"n1","status":"created","destination_id":"d1"}}\', flush=True)',
+                'sys.stderr.write("boom\\n")',
+                "sys.exit(1)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Monkeypatch subprocess.Popen inside apple_notes via wrapper to run python helper
+    import upnote_to_apple_notes.apple_notes as apple_notes_mod
+
+    orig_popen = subprocess.Popen
+
+    def fake_popen(cmd, **kwargs):
+        return orig_popen([sys.executable, str(helper)], **kwargs)
+
+    seen: list[dict[str, object]] = []
+    apple_notes_mod.subprocess.Popen = fake_popen
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            run_jxa_import_stream(
+                tmp_path / "ignored.js",
+                {"notes": []},
+                seen.append,
+                timeout_seconds=5.0,
+            )
+    finally:
+        apple_notes_mod.subprocess.Popen = orig_popen
+
+    assert seen == [{"source_id": "n1", "status": "created", "destination_id": "d1"}]
