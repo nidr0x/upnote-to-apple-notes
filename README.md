@@ -22,9 +22,10 @@ UV_CACHE_DIR=.uv-cache uv run upnote-to-apple-notes extract --export-root ./expo
 UV_CACHE_DIR=.uv-cache uv run upnote-to-apple-notes preflight --export-root ./export
 ```
 
-`preflight` must return `"ready": true`. It lists copied assets and unresolved local
-image references. It blocks a note if two of its attachments share a filename;
-the importer matches attachments by filename.
+If UpNote is stored in a non-standard location, pass `--db-path /path/to/UpNote.sqlite` to `discover`, `extract`, or `migrate`. `extract` snapshots the SQLite database (including WAL/SHM sidecars) before reading and copies only assets referenced by active notes, automatically disambiguating duplicate attachment filenames.
+
+`preflight` must return `"ready": true`. It lists copied assets, unresolved local
+image references, and any non-blocking warnings (such as orphaned notebooks or notes in multiple notebooks).
 
 If extraction reports that macOS denied access to the database, grant Full Disk Access to Terminal or Codex in System Settings > Privacy & Security, then run the command again.
 
@@ -76,15 +77,15 @@ UV_CACHE_DIR=.uv-cache uv run upnote-to-apple-notes resume \
   --batch-size 50
 ```
 
-The importer saves state after every batch. If Apple Notes or its scripting launcher fails, the current batch is marked failed before the process exits. `resume` retries it without recreating completed notes.
+The importer saves state per account after every note (streaming JSONL results) with file locking to prevent concurrent runs and transient AppleEvent retries (`--timeout`, `--retries`). If Apple Notes or its scripting launcher fails mid-batch, already-imported notes keep their `destination_id` and remaining notes are marked failed. `resume` retries them without recreating completed notes.
 
 ## What Is Preserved
 
-- Nested notebook/category hierarchy
-- Note titles and HTML bodies
+- Nested notebook/category hierarchy (orphan references fall back to `_Orphaned` with a preflight warning)
+- Note titles and HTML bodies (heading injected when needed so Apple Notes preserves the title)
 - Original UpNote creation and modification dates
 - UpNote tags as Apple Notes `#tags`
-- Local image references as Apple Notes-owned attachments
+- Local images embedded inline via `data:` URIs (up to 20 MB) and other files as Apple Notes attachments
 - UpNote Spaces, internal note IDs, and file IDs in the manifest and capability report
 - A visible `UpNote source: upnote:<id>` footer for duplicate prevention, updates, and verification
 
@@ -119,7 +120,7 @@ Asset extraction is additive. Existing files under `export/assets/` are not dele
 
 ## Rollback
 
-Guided migrations create a session ID in importer state. Preview the notes created by a session:
+Guided and manual imports print a `Session ID: ...` and record it in account-scoped importer state. Preview the notes created by a session:
 
 ```bash
 UV_CACHE_DIR=.uv-cache uv run upnote-to-apple-notes rollback \
@@ -137,3 +138,9 @@ UV_CACHE_DIR=.uv-cache uv run --with pytest pytest -v
 ```
 
 `UV_CACHE_DIR=.uv-cache` keeps the uv cache inside the repository. `uv run --with pytest` installs pytest only for that run.
+
+To run the opt-in live macOS Apple Notes roundtrip test against `"On My Mac"`:
+
+```bash
+RUN_MACOS_LIVE_TESTS=1 UV_CACHE_DIR=.uv-cache uv run --with pytest pytest -m macos_live -v
+```

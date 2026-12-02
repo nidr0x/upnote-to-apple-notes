@@ -14,6 +14,14 @@ class DiscoveryError(RuntimeError):
         super().__init__(f"Could not find UpNote.sqlite in: {checked}")
 
 
+def _find_assets_path(root: Path) -> Path | None:
+    assets_candidates = (root / "files", root / "images", root / "blob_storage")
+    return next(
+        (candidate for candidate in assets_candidates if candidate.exists()),
+        None,
+    )
+
+
 def discover_upnote_source(search_roots: list[Path]) -> SourceLocation:
     checked_locations: list[Path] = []
 
@@ -22,18 +30,26 @@ def discover_upnote_source(search_roots: list[Path]) -> SourceLocation:
         for database_name in DATABASE_FILENAMES:
             database_path = root / database_name
             if database_path.is_file():
-                assets_candidates = (root / "files", root / "images")
-                assets_path = next(
-                    (candidate for candidate in assets_candidates if candidate.exists()),
-                    None,
-                )
                 return SourceLocation(
                     database_path=database_path,
-                    assets_path=assets_path,
+                    assets_path=_find_assets_path(root),
                     checked_locations=checked_locations,
                 )
 
     raise DiscoveryError(checked_locations)
+
+
+def discover_explicit_source(database_path: Path) -> SourceLocation:
+    expanded = database_path.expanduser()
+    if expanded.is_file():
+        return SourceLocation(
+            database_path=expanded,
+            assets_path=_find_assets_path(expanded.parent),
+            checked_locations=[expanded],
+        )
+    if expanded.is_dir():
+        return discover_upnote_source([expanded])
+    raise DiscoveryError([expanded])
 
 
 def discover_default_source() -> SourceLocation:
@@ -48,6 +64,5 @@ def discover_default_source() -> SourceLocation:
             / "Application Support"
             / "upnote",
             Path.home() / "Library" / "Application Support" / "UpNote",
-            Path.home() / "Library" / "Containers",
         ]
     )

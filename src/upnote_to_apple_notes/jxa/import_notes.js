@@ -1,41 +1,75 @@
-function run() {
-  ObjC.import("Foundation");
+const SYSTEM_TRASH_NAMES = [
+  "recently deleted",
+  "eliminadas recientemente",
+  "zuletzt gelöscht",
+  "suppressions récentes",
+  "eliminati di recente",
+  "apagadas recentemente",
+  "最近削除した項目",
+  "最近删除",
+];
 
-  const notesApp = Application("Notes");
-  notesApp.includeStandardAdditions = true;
-  const stdin = $.NSFileHandle.fileHandleWithStandardInput;
-  const data = stdin.readDataToEndOfFile;
-  const payload = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
-  const accounts = notesApp.accounts();
-  const requestedAccountName = payload.account_name;
-  const matchingAccounts = requestedAccountName
-    ? accounts.filter((account) => account.name() === requestedAccountName)
-    : accounts;
-  const account = matchingAccounts[0];
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
 
-  if (!account) {
-    const suffix = requestedAccountName ? ` named ${requestedAccountName}` : "";
-    throw new Error(`No Apple Notes account is available${suffix}`);
-  }
-  if (requestedAccountName && matchingAccounts.length > 1) {
-    throw new Error(`More than one Apple Notes account is named ${requestedAccountName}`);
-  }
+const MIME_BY_EXTENSION = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".bmp": "image/bmp",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+  ".heic": "image/heic",
+};
 
-  function readText(path) {
-    const source = $.NSString.stringWithContentsOfFileEncodingError(
-      $(path),
-      $.NSUTF8StringEncoding,
-      null
-    );
-    if (!source || source.js === undefined) {
-      throw new Error(`Unable to read note HTML at ${path}`);
+function createImporter(env) {
+  const notesApp = env.notesApp;
+
+  function isTrashFolder(folder) {
+    try {
+      const name = String(folder.name() || "").trim().toLowerCase();
+      return SYSTEM_TRASH_NAMES.indexOf(name) !== -1;
+    } catch (_err) {
+      return false;
     }
-    return source.js;
   }
 
   function childFolder(container, name) {
     const matches = container.folders.whose({ name })();
     return matches.length > 0 ? matches[0] : null;
+  }
+
+  function getDefaultFolder(account) {
+    try {
+      if (typeof account.defaultFolder === "function") {
+        const candidate = account.defaultFolder();
+        if (candidate) {
+          return candidate;
+        }
+      }
+    } catch (_err) {
+      // Fall back to standard Notes folder or account root.
+    }
+    const notesFolder = childFolder(account, "Notes");
+    return notesFolder || account;
+  }
+
+  function getDefaultFolderInfo(account) {
+    const folder = getDefaultFolder(account);
+    if (!folder || folder === account) {
+      return { folder: account, id: null, name: null };
+    }
+    try {
+      return {
+        folder,
+        id: typeof folder.id === "function" ? String(folder.id()) : null,
+        name: typeof folder.name === "function" ? String(folder.name()) : null,
+      };
+    } catch (_err) {
+      return { folder, id: null, name: null };
+    }
   }
 
   function parseRequiredDate(value, fieldName, sourceId) {
@@ -56,6 +90,18 @@ function run() {
       .replace(/\"/g, "&quot;");
   }
 
+  function stripHtmlTags(html) {
+    return String(html || "")
+      .replace(/<[^>]*>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function normalizedTags(tags) {
     return (Array.isArray(tags) ? tags : [])
       .map((tag) => String(tag).trim().replace(/^#+/, "").replace(/\s+/g, "-"))
@@ -63,12 +109,62 @@ function run() {
       .map((tag) => `#${tag}`);
   }
 
-  function bodyWithMetadata(body, tags, marker) {
+  function extensionOf(filePath) {
+    const match = String(filePath || "").match(/(\.[a-zA-Z0-9]+)$/);
+    return match ? match[1].toLowerCase() : "";
+  }
+
+  function embedInlineImages(html, inlineImagePaths) {
+    if (!Array.isArray(inlineImagePaths) || inlineImagePaths.length === 0) {
+      return html;
+    }
+    const allowedByPath = {};
+    for (const candidate of inlineImagePaths) {
+      allowedByPath[String(candidate)] = true;
+    }
+
+    return String(html).replace(
+      /(<img\b[^>]*\bsrc=)(["'])(file:\/\/[^"']+)\2/gi,
+      function (fullMatch, prefix, quote, fileUrl) {
+        let localPath;
+        try {
+          localPath = decodeURIComponent(fileUrl.replace(/^file:\/\//i, ""));
+        } catch (_err) {
+          return fullMatch;
+        }
+        if (!allowedByPath[localPath]) {
+          return fullMatch;
+        }
+        const mime = MIME_BY_EXTENSION[extensionOf(localPath)];
+        if (!mime) {
+          return fullMatch;
+        }
+        try {
+          if (typeof env.fileSize === "function" && env.fileSize(localPath) > MAX_INLINE_IMAGE_BYTES) {
+            return fullMatch;
+          }
+          const b64 = env.readBase64(localPath);
+          if (!b64) {
+            return fullMatch;
+          }
+          return `${prefix}${quote}data:${mime};base64,${b64}${quote}`;
+        } catch (_err) {
+          return fullMatch;
+        }
+      }
+    );
+  }
+
+  function bodyWithMetadata(title, body, tags, marker) {
+    const trimmedTitle = String(title || "").trim();
+    const plainBody = stripHtmlTags(body);
+    const needsHeading = trimmedTitle.length > 0 && plainBody.indexOf(trimmedTitle) !== 0;
+    const heading = needsHeading ? `<h1>${escapeHtml(trimmedTitle)}</h1>` : "";
     const renderedTags = normalizedTags(tags);
     const tagFooter = renderedTags.length > 0
       ? `<p>${renderedTags.map(escapeHtml).join(" ")}</p>`
       : "";
-    return `${body}${tagFooter}<p>UpNote source: ${escapeHtml(marker)}</p>`;
+    return `${heading}${body}${tagFooter}<p>UpNote source: ${escapeHtml(marker)}</p>`;
   }
 
   function sourceMarker(body) {
@@ -76,23 +172,181 @@ function run() {
     return match ? match[1] : null;
   }
 
-  function collectImportedNotes(container, wantedMarkers, foundNotes, folderPath) {
-    for (const note of container.notes()) {
-      const marker = sourceMarker(note.body());
-      if (marker && wantedMarkers[marker]) {
-        if (!foundNotes[marker]) {
-          foundNotes[marker] = [];
+  function collectImportedNotes(accountContainer, wantedMarkers, foundNotes, folderPath) {
+    const defaultInfo = getDefaultFolderInfo(accountContainer);
+    const seenNoteIds = {};
+
+    function recordMatch(marker, note, currentPath, defaultFolderName, cachedBody) {
+      if (!foundNotes[marker]) {
+        foundNotes[marker] = [];
+      }
+      foundNotes[marker].push({
+        note,
+        folderPath: currentPath,
+        defaultFolderName: defaultFolderName || null,
+        cachedBody: cachedBody !== undefined ? String(cachedBody) : undefined,
+      });
+    }
+
+    function walkFolder(folder, currentPath, depth) {
+      if (isTrashFolder(folder)) {
+        return;
+      }
+      let folderId = null;
+      try {
+        if (typeof folder.id === "function") {
+          folderId = String(folder.id());
         }
-        foundNotes[marker].push({ note, folderPath });
+      } catch (_err) {
+        folderId = null;
+      }
+      const isDefaultRoot =
+        depth === 0 && defaultInfo.id !== null && folderId === defaultInfo.id;
+      const effectivePath = isDefaultRoot ? [] : currentPath;
+      const defaultFolderName = isDefaultRoot ? defaultInfo.name : null;
+
+      const notesProxy = folder.notes;
+      const notesList = typeof notesProxy === "function" ? notesProxy() : [];
+      let bulkIds = null;
+      let bulkBodies = null;
+      try {
+        if (
+          typeof notesProxy.id === "function" &&
+          typeof notesProxy.body === "function"
+        ) {
+          bulkIds = notesProxy.id();
+          bulkBodies = notesProxy.body();
+        }
+      } catch (_err) {
+        bulkIds = null;
+        bulkBodies = null;
+      }
+
+      if (
+        Array.isArray(bulkIds) &&
+        Array.isArray(bulkBodies) &&
+        bulkIds.length === notesList.length &&
+        bulkBodies.length === notesList.length
+      ) {
+        for (let i = 0; i < bulkIds.length; i += 1) {
+          const noteId = String(bulkIds[i]);
+          if (seenNoteIds[noteId]) {
+            continue;
+          }
+          seenNoteIds[noteId] = true;
+          const marker = sourceMarker(bulkBodies[i]);
+          if (marker && wantedMarkers[marker]) {
+            recordMatch(marker, notesList[i], effectivePath, defaultFolderName, bulkBodies[i]);
+          }
+        }
+      } else {
+        for (const note of notesList) {
+          const noteId = String(note.id());
+          if (seenNoteIds[noteId]) {
+            continue;
+          }
+          seenNoteIds[noteId] = true;
+          const bodyText = String(note.body());
+          const marker = sourceMarker(bodyText);
+          if (marker && wantedMarkers[marker]) {
+            recordMatch(marker, note, effectivePath, defaultFolderName, bodyText);
+          }
+        }
+      }
+
+      const subFolders = typeof folder.folders === "function" ? folder.folders() : [];
+      for (const subFolder of subFolders) {
+        walkFolder(
+          subFolder,
+          effectivePath.concat([String(subFolder.name())]),
+          depth + 1
+        );
       }
     }
-    for (const folder of container.folders()) {
-      collectImportedNotes(
-        folder,
-        wantedMarkers,
-        foundNotes,
-        folderPath.concat([String(folder.name())])
-      );
+
+    const topFolders =
+      typeof accountContainer.folders === "function" ? accountContainer.folders() : [];
+    for (const folder of topFolders) {
+      walkFolder(folder, [String(folder.name())], 0);
+    }
+  }
+
+  function folderPathForNote(note, account, defaultInfo) {
+    try {
+      if (typeof note.container !== "function") {
+        return null;
+      }
+      const accountId = typeof account.id === "function" ? String(account.id()) : null;
+      const segments = [];
+      let current = note.container();
+      let guard = 0;
+      while (current && guard < 32) {
+        guard += 1;
+        const currentId = typeof current.id === "function" ? String(current.id()) : null;
+        if (accountId && currentId === accountId) {
+          break;
+        }
+        if (isTrashFolder(current)) {
+          return { inTrash: true, folderPath: [], defaultFolderName: null };
+        }
+        const name = typeof current.name === "function" ? String(current.name()) : "";
+        let parent = null;
+        try {
+          parent = typeof current.container === "function" ? current.container() : null;
+        } catch (_err) {
+          parent = null;
+        }
+        const parentId =
+          parent && typeof parent.id === "function" ? String(parent.id()) : null;
+        const isTopLevelDefault =
+          defaultInfo.id !== null &&
+          currentId === defaultInfo.id &&
+          (!parent || (accountId && parentId === accountId));
+        if (isTopLevelDefault) {
+          return { inTrash: false, folderPath: segments, defaultFolderName: name };
+        }
+        if (name) {
+          segments.unshift(name);
+        }
+        current = parent;
+      }
+      return { inTrash: false, folderPath: segments, defaultFolderName: null };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function findNoteById(account, destinationId, expectedMarker) {
+    if (!destinationId) {
+      return null;
+    }
+    try {
+      if (!account.notes || typeof account.notes.byId !== "function") {
+        return null;
+      }
+      const candidate = account.notes.byId(String(destinationId));
+      if (!candidate) {
+        return null;
+      }
+      const actualId = String(candidate.id());
+      if (actualId !== String(destinationId)) {
+        return null;
+      }
+      const defaultInfo = getDefaultFolderInfo(account);
+      const pathInfo = folderPathForNote(candidate, account, defaultInfo);
+      if (!pathInfo || pathInfo.inTrash) {
+        return null;
+      }
+      if (expectedMarker && sourceMarker(candidate.body()) !== expectedMarker) {
+        return null;
+      }
+      return {
+        note: candidate,
+        folderPath: pathInfo.folderPath,
+        defaultFolderName: pathInfo.defaultFolderName,
+      };
+    } catch (_err) {
+      return null;
     }
   }
 
@@ -105,8 +359,9 @@ function run() {
     return {
       destination_id: String(note.id()),
       title: String(note.name()),
-      body: String(note.body()),
+      body: record.cachedBody !== undefined ? record.cachedBody : String(note.body()),
       folder_path: record.folderPath,
+      default_folder_name: record.defaultFolderName || null,
       created_at: new Date(note.creationDate()).toISOString(),
       updated_at: new Date(note.modificationDate()).toISOString(),
       attachment_names: Object.values(attachmentsById),
@@ -119,9 +374,9 @@ function run() {
       existingNames[String(attachment.name())] = true;
     }
     for (const path of paths || []) {
-      const name = String($(path).lastPathComponent.js);
+      const name = env.pathBasename(path);
       if (!existingNames[name]) {
-        notesApp.make({ new: "attachment", at: note, withData: Path(path) });
+        notesApp.make({ new: "attachment", at: note, withData: env.makePath(path) });
         existingNames[name] = true;
       }
     }
@@ -132,22 +387,46 @@ function run() {
     return JSON.stringify(left) === JSON.stringify(right);
   }
 
-  function importedNoteRecords(markers) {
-    const wantedMarkers = {};
-    for (const marker of markers) {
-      wantedMarkers[marker] = true;
+  function resolveMarkersWithDirectIds(account, markerItems) {
+    const recordsByMarker = {};
+    const unresolvedMarkers = {};
+    let needsScan = false;
+
+    for (const item of markerItems) {
+      const marker = typeof item === "string" ? item : item.marker;
+      const destinationId = typeof item === "string" ? null : item.destination_id;
+      if (destinationId) {
+        const direct = findNoteById(account, destinationId, marker);
+        if (direct) {
+          recordsByMarker[marker] = [direct];
+          continue;
+        }
+      }
+      unresolvedMarkers[marker] = true;
+      needsScan = true;
     }
-    const foundNotes = {};
-    collectImportedNotes(account, wantedMarkers, foundNotes, []);
-    const summaries = {};
-    for (const marker of markers) {
-      summaries[marker] = (foundNotes[marker] || []).map(noteSummary);
+
+    if (needsScan) {
+      const scanned = {};
+      collectImportedNotes(account, unresolvedMarkers, scanned, []);
+      for (const marker of Object.keys(unresolvedMarkers)) {
+        recordsByMarker[marker] = scanned[marker] || [];
+      }
     }
-    return summaries;
+    return recordsByMarker;
   }
 
-  if (payload.operation === "accounts") {
-    return JSON.stringify({ accounts: accounts.map((candidate) => candidate.name()) });
+  function importedNoteRecords(account, markers, destinationIdsByMarker) {
+    const markerItems = markers.map((marker) => ({
+      marker,
+      destination_id: destinationIdsByMarker ? destinationIdsByMarker[marker] : null,
+    }));
+    const resolved = resolveMarkersWithDirectIds(account, markerItems);
+    const summaries = {};
+    for (const marker of markers) {
+      summaries[marker] = (resolved[marker] || []).map(noteSummary);
+    }
+    return summaries;
   }
 
   function ensureFolder(container, name) {
@@ -162,9 +441,9 @@ function run() {
     });
   }
 
-  function resolveContainer(folderPath) {
+  function resolveContainer(account, folderPath) {
     if (!folderPath || folderPath.length === 0) {
-      return account;
+      return getDefaultFolder(account);
     }
 
     let container = account;
@@ -174,120 +453,253 @@ function run() {
     return container;
   }
 
-  if (payload.operation === "verify") {
-    return JSON.stringify({ notes: importedNoteRecords(payload.markers || []) });
-  }
+  function runPayload(payload) {
+    const accounts = notesApp.accounts();
+    if (payload.operation === "accounts") {
+      return { accounts: accounts.map((candidate) => candidate.name()) };
+    }
 
-  if (payload.operation === "rollback") {
-    const markers = (payload.notes || []).map((note) => note.marker);
-    const records = importedNoteRecords(markers);
-    const outcomes = (payload.notes || []).map((target) => {
-      const matches = records[target.marker] || [];
-      const match = matches.find(
-        (candidate) => candidate.destination_id === String(target.destination_id)
-      );
-      if (!match) {
-        return { source_id: target.source_id, status: "failed", error: "Destination note not found" };
-      }
-      if (
-        target.expected_title && match.title !== String(target.expected_title)
-      ) {
-        return { source_id: target.source_id, status: "failed", error: "Destination note was edited after import" };
-      }
-      if (
-        target.expected_updated_at &&
-        Math.abs(new Date(match.updated_at).getTime() - new Date(target.expected_updated_at).getTime()) > 1000
-      ) {
-        return { source_id: target.source_id, status: "failed", error: "Destination note was edited after import" };
-      }
-      const wanted = {};
-      wanted[target.marker] = true;
-      const found = {};
-      collectImportedNotes(account, wanted, found, []);
-      const record = (found[target.marker] || []).find(
-        (candidate) => String(candidate.note.id()) === String(target.destination_id)
-      );
-      if (!record) {
-        return { source_id: target.source_id, status: "failed", error: "Destination identity changed" };
-      }
-      record.note.delete();
-      return { source_id: target.source_id, status: "deleted" };
-    });
-    return JSON.stringify({ notes: outcomes });
-  }
+    const requestedAccountName = payload.account_name;
+    const matchingAccounts = requestedAccountName
+      ? accounts.filter((account) => account.name() === requestedAccountName)
+      : accounts;
+    const account = matchingAccounts[0];
 
-  const notes = payload.notes || [];
-  const wantedMarkers = {};
-  for (const note of notes) {
-    wantedMarkers[note.marker] = true;
-  }
-  const existingNotes = {};
-  collectImportedNotes(account, wantedMarkers, existingNotes, []);
+    if (!account) {
+      const suffix = requestedAccountName ? ` named ${requestedAccountName}` : "";
+      throw new Error(`No Apple Notes account is available${suffix}`);
+    }
+    if (requestedAccountName && matchingAccounts.length > 1) {
+      throw new Error(`More than one Apple Notes account is named ${requestedAccountName}`);
+    }
 
-  const results = notes.map((note) => {
-    const folderPath = Array.isArray(note.folder) ? note.folder : [];
-    let created = null;
-    try {
-      const body = bodyWithMetadata(readText(note.html_path), note.tags, note.marker);
-      const container = resolveContainer(folderPath);
-      const creationDate = parseRequiredDate(note.created_at, "created_at", note.source_id);
-      const modificationDate = parseRequiredDate(note.updated_at, "updated_at", note.source_id);
-      const matches = existingNotes[note.marker] || [];
-      if (matches.length > 1) {
-        throw new Error(`Duplicate Apple Notes found for ${note.marker}`);
-      }
-      const existingRecord = matches[0];
-      if (existingRecord) {
-        const existing = existingRecord.note;
-        if (!samePath(existingRecord.folderPath, folderPath)) {
-          notesApp.move(existing, { to: container });
+    if (payload.operation === "verify") {
+      return {
+        notes: importedNoteRecords(
+          account,
+          payload.markers || [],
+          payload.destination_ids_by_marker || null
+        ),
+      };
+    }
+
+    if (payload.operation === "rollback") {
+      const targets = payload.notes || [];
+      const resolved = resolveMarkersWithDirectIds(account, targets);
+      const outcomes = targets.map((target) => {
+        const matches = resolved[target.marker] || [];
+        const record = matches.find(
+          (candidate) => String(candidate.note.id()) === String(target.destination_id)
+        );
+        if (!record) {
+          return { source_id: target.source_id, status: "failed", error: "Destination note not found" };
         }
-        existing.name = note.title;
-        existing.body = body;
-        existing.modificationDate = modificationDate;
-        const attachmentNames = ensureAttachments(existing, note.attachment_paths);
-        return {
+        const match = noteSummary(record);
+        if (
+          target.expected_title && match.title !== String(target.expected_title)
+        ) {
+          return { source_id: target.source_id, status: "failed", error: "Destination note was edited after import" };
+        }
+        if (
+          target.expected_updated_at &&
+          Math.abs(new Date(match.updated_at).getTime() - new Date(target.expected_updated_at).getTime()) > 5000
+        ) {
+          return { source_id: target.source_id, status: "failed", error: "Destination note was edited after import" };
+        }
+        record.note.delete();
+        return { source_id: target.source_id, status: "deleted" };
+      });
+      return { notes: outcomes };
+    }
+
+    const notes = payload.notes || [];
+    const existingNotes = {};
+    const wantedMarkers = {};
+    let needsScan = false;
+
+    for (const note of notes) {
+      if (note.destination_id) {
+        const direct = findNoteById(account, note.destination_id, note.marker);
+        if (direct) {
+          existingNotes[note.marker] = [direct];
+          continue;
+        }
+      }
+      wantedMarkers[note.marker] = true;
+      needsScan = true;
+    }
+
+    if (needsScan) {
+      collectImportedNotes(account, wantedMarkers, existingNotes, []);
+    }
+
+    const streamJsonl = Boolean(payload.stream_jsonl && typeof env.writeLine === "function");
+    const results = notes.map((note) => {
+      const folderPath = Array.isArray(note.folder) ? note.folder : [];
+      let created = null;
+      let outcome;
+      try {
+        const rawHtml = env.readText(note.html_path);
+        const embeddedHtml = embedInlineImages(rawHtml, note.inline_image_paths || []);
+        const body = bodyWithMetadata(note.title, embeddedHtml, note.tags, note.marker);
+        const container = resolveContainer(account, folderPath);
+        const creationDate = parseRequiredDate(note.created_at, "created_at", note.source_id);
+        const modificationDate = parseRequiredDate(note.updated_at, "updated_at", note.source_id);
+        const matches = existingNotes[note.marker] || [];
+        if (matches.length > 1) {
+          throw new Error(`Duplicate Apple Notes found for ${note.marker}`);
+        }
+        const existingRecord = matches[0];
+        if (existingRecord) {
+          const existing = existingRecord.note;
+          if (!samePath(existingRecord.folderPath, folderPath)) {
+            notesApp.move(existing, { to: container });
+          }
+          existing.body = body;
+          const attachmentNames = ensureAttachments(existing, note.attachment_paths);
+          let dateWarning = null;
+          try {
+            existing.modificationDate = modificationDate;
+          } catch (dateError) {
+            dateWarning = String(dateError);
+          }
+          outcome = {
+            source_id: note.source_id,
+            status: "updated",
+            marker: note.marker,
+            folder_path: folderPath,
+            destination_id: String(existing.id()),
+            destination_title: String(existing.name()),
+            destination_updated_at: new Date(existing.modificationDate()).toISOString(),
+            attachment_names: attachmentNames,
+          };
+          if (dateWarning) {
+            outcome.date_warning = dateWarning;
+          }
+        } else {
+          created = notesApp.make({
+            new: "note",
+            at: container,
+            withProperties: { name: note.title, body, creationDate, modificationDate },
+          });
+          const attachmentNames = ensureAttachments(created, note.attachment_paths);
+          let dateWarning = null;
+          if (attachmentNames.length > 0) {
+            try {
+              created.modificationDate = modificationDate;
+            } catch (dateError) {
+              dateWarning = String(dateError);
+            }
+          }
+          outcome = {
+            source_id: note.source_id,
+            status: "created",
+            marker: note.marker,
+            folder_path: folderPath,
+            destination_id: String(created.id()),
+            destination_title: String(created.name()),
+            destination_updated_at: new Date(created.modificationDate()).toISOString(),
+            attachment_names: attachmentNames,
+          };
+          if (dateWarning) {
+            outcome.date_warning = dateWarning;
+          }
+        }
+      } catch (error) {
+        const partialResult = {
           source_id: note.source_id,
-          status: "updated",
+          status: "failed",
           marker: note.marker,
           folder_path: folderPath,
-          destination_id: String(existing.id()),
-          destination_title: String(existing.name()),
-          destination_updated_at: new Date(existing.modificationDate()).toISOString(),
-          attachment_names: attachmentNames,
+          error: String(error),
         };
+        if (created) {
+          partialResult.destination_id = String(created.id());
+          partialResult.created_by_importer = true;
+        }
+        outcome = partialResult;
       }
-      created = notesApp.make({
-        new: "note",
-        at: container,
-        withProperties: { name: note.title, body, creationDate, modificationDate },
-      });
-      const attachmentNames = ensureAttachments(created, note.attachment_paths);
-      return {
-        source_id: note.source_id,
-        status: "created",
-        marker: note.marker,
-        folder_path: folderPath,
-        destination_id: String(created.id()),
-        destination_title: String(created.name()),
-        destination_updated_at: new Date(created.modificationDate()).toISOString(),
-        attachment_names: attachmentNames,
-      };
-    } catch (error) {
-      const partialResult = {
-        source_id: note.source_id,
-        status: "failed",
-        marker: note.marker,
-        folder_path: folderPath,
-        error: String(error),
-      };
-      if (created) {
-        partialResult.destination_id = String(created.id());
-        partialResult.created_by_importer = true;
-      }
-      return partialResult;
-    }
-  });
 
-  return JSON.stringify({ notes: results });
+      if (streamJsonl) {
+        env.writeLine(JSON.stringify({ type: "note_result", note: outcome }));
+      }
+      return outcome;
+    });
+
+    if (streamJsonl) {
+      env.writeLine(JSON.stringify({ type: "done" }));
+    }
+    return { notes: results };
+  }
+
+  return {
+    runPayload,
+    collectImportedNotes,
+    bodyWithMetadata,
+    embedInlineImages,
+    isTrashFolder,
+  };
+}
+
+function run() {
+  ObjC.import("Foundation");
+
+  const notesApp = Application("Notes");
+  notesApp.includeStandardAdditions = true;
+  const stdin = $.NSFileHandle.fileHandleWithStandardInput;
+  const data = stdin.readDataToEndOfFile;
+  const payload = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+  const stdoutHandle = $.NSFileHandle.fileHandleWithStandardOutput;
+  const fileManager = $.NSFileManager.defaultManager;
+
+  const env = {
+    notesApp,
+    readText: function (path) {
+      const source = $.NSString.stringWithContentsOfFileEncodingError(
+        $(path),
+        $.NSUTF8StringEncoding,
+        null
+      );
+      if (!source || source.js === undefined) {
+        throw new Error(`Unable to read note HTML at ${path}`);
+      }
+      return source.js;
+    },
+    readBase64: function (path) {
+      const bytes = $.NSData.dataWithContentsOfFile($(path));
+      if (!bytes) {
+        return null;
+      }
+      const encoded = bytes.base64EncodedStringWithOptions(0);
+      return encoded ? encoded.js : null;
+    },
+    fileSize: function (path) {
+      const attrs = fileManager.attributesOfItemAtPathError($(path), null);
+      if (!attrs) {
+        return 0;
+      }
+      return Number(ObjC.unwrap(attrs.objectForKey($.NSFileSize)) || 0);
+    },
+    pathBasename: function (path) {
+      return String($(path).lastPathComponent.js);
+    },
+    makePath: function (path) {
+      return Path(path);
+    },
+    writeLine: function (line) {
+      const text = $.NSString.alloc.initWithUTF8String(`${line}\n`);
+      stdoutHandle.writeData(text.dataUsingEncoding($.NSUTF8StringEncoding));
+    },
+  };
+
+  const importer = createImporter(env);
+  const result = importer.runPayload(payload);
+  if (payload.stream_jsonl) {
+    return;
+  }
+  return JSON.stringify(result);
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { createImporter };
 }

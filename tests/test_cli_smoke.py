@@ -27,3 +27,25 @@ def test_migrate_parser_exposes_canary_option():
     )
 
     assert args.canary == 5
+
+
+def test_parsers_expose_db_path_timeout_and_retries_options():
+    parser = build_parser()
+    extract_args = parser.parse_args(
+        ["extract", "--export-root", "export", "--db-path", "/tmp/UpNote.sqlite"]
+    )
+    import_args = parser.parse_args(
+        [
+            "import",
+            "--export-root",
+            "export",
+            "--timeout",
+            "45",
+            "--retries",
+            "4",
+        ]
+    )
+
+    assert str(extract_args.db_path) == "/tmp/UpNote.sqlite"
+    assert import_args.timeout == 45.0
+    assert import_args.retries == 4

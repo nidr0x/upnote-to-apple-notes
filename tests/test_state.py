@@ -161,3 +161,33 @@ def test_build_import_report_counts_statuses():
 
     assert report["counts"] == {"imported": 2, "failed": 1}
     assert len(report["notes"]) == 3
+
+
+def test_account_name_round_trips_and_state_paths_are_isolated(tmp_path: Path) -> None:
+    from upnote_to_apple_notes.state import (
+        load_state,
+        save_state,
+        state_path_for_account,
+    )
+
+    p1 = state_path_for_account(tmp_path, "alice@icloud.com")
+    p2 = state_path_for_account(tmp_path, "On My Mac")
+    p_default = state_path_for_account(tmp_path, None)
+
+    assert p1 != p2
+    assert p1 != p_default
+
+    state = ImportState(account_name="alice@icloud.com")
+    save_state(p1, state)
+    loaded = load_state(p1)
+    assert loaded.account_name == "alice@icloud.com"
+
+
+def test_state_lock_blocks_concurrent_lock_acquisition(tmp_path: Path) -> None:
+    from upnote_to_apple_notes.state import state_lock
+
+    state_file = tmp_path / "state" / "import-state.json"
+    with state_lock(state_file):
+        with pytest.raises(RuntimeError, match="Another import process"):
+            with state_lock(state_file):
+                pass
