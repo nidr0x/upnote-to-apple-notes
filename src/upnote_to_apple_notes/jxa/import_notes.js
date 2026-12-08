@@ -172,9 +172,23 @@ function createImporter(env) {
     return match ? match[1] : null;
   }
 
-  function collectImportedNotes(accountContainer, wantedMarkers, foundNotes, folderPath) {
+  function collectImportedNotes(
+    accountContainer,
+    wantedMarkers,
+    foundNotes,
+    folderPath,
+    knownDestinationIds
+  ) {
     const defaultInfo = getDefaultFolderInfo(accountContainer);
     const seenNoteIds = {};
+    const skipNoteIds = {};
+    if (Array.isArray(knownDestinationIds)) {
+      for (const knownId of knownDestinationIds) {
+        if (knownId) {
+          skipNoteIds[String(knownId)] = true;
+        }
+      }
+    }
 
     function recordMatch(marker, note, currentPath, defaultFolderName, cachedBody) {
       if (!foundNotes[marker]) {
@@ -208,35 +222,55 @@ function createImporter(env) {
       const notesProxy = folder.notes;
       const notesList = typeof notesProxy === "function" ? notesProxy() : [];
       let bulkIds = null;
-      let bulkBodies = null;
       try {
-        if (
-          typeof notesProxy.id === "function" &&
-          typeof notesProxy.body === "function"
-        ) {
+        if (typeof notesProxy.id === "function") {
           bulkIds = notesProxy.id();
-          bulkBodies = notesProxy.body();
         }
       } catch (_err) {
         bulkIds = null;
-        bulkBodies = null;
       }
 
-      if (
-        Array.isArray(bulkIds) &&
-        Array.isArray(bulkBodies) &&
-        bulkIds.length === notesList.length &&
-        bulkBodies.length === notesList.length
-      ) {
+      if (Array.isArray(bulkIds) && bulkIds.length === notesList.length) {
+        const indicesToCheck = [];
         for (let i = 0; i < bulkIds.length; i += 1) {
           const noteId = String(bulkIds[i]);
           if (seenNoteIds[noteId]) {
             continue;
           }
           seenNoteIds[noteId] = true;
-          const marker = sourceMarker(bulkBodies[i]);
-          if (marker && wantedMarkers[marker]) {
-            recordMatch(marker, notesList[i], effectivePath, defaultFolderName, bulkBodies[i]);
+          if (skipNoteIds[noteId]) {
+            continue;
+          }
+          indicesToCheck.push(i);
+        }
+        if (indicesToCheck.length > 0) {
+          let bulkBodies = null;
+          if (
+            indicesToCheck.length === bulkIds.length &&
+            typeof notesProxy.body === "function"
+          ) {
+            try {
+              bulkBodies = notesProxy.body();
+            } catch (_err) {
+              bulkBodies = null;
+            }
+          }
+          if (Array.isArray(bulkBodies) && bulkBodies.length === notesList.length) {
+            for (const i of indicesToCheck) {
+              const marker = sourceMarker(bulkBodies[i]);
+              if (marker && wantedMarkers[marker]) {
+                recordMatch(marker, notesList[i], effectivePath, defaultFolderName, bulkBodies[i]);
+              }
+            }
+          } else {
+            for (const i of indicesToCheck) {
+              const note = notesList[i];
+              const bodyText = String(note.body());
+              const marker = sourceMarker(bodyText);
+              if (marker && wantedMarkers[marker]) {
+                recordMatch(marker, note, effectivePath, defaultFolderName, bodyText);
+              }
+            }
           }
         }
       } else {
@@ -246,6 +280,9 @@ function createImporter(env) {
             continue;
           }
           seenNoteIds[noteId] = true;
+          if (skipNoteIds[noteId]) {
+            continue;
+          }
           const bodyText = String(note.body());
           const marker = sourceMarker(bodyText);
           if (marker && wantedMarkers[marker]) {
@@ -530,7 +567,13 @@ function createImporter(env) {
     }
 
     if (needsScan) {
-      collectImportedNotes(account, wantedMarkers, existingNotes, []);
+      collectImportedNotes(
+        account,
+        wantedMarkers,
+        existingNotes,
+        [],
+        payload.known_destination_ids
+      );
     }
 
     const streamJsonl = Boolean(payload.stream_jsonl && typeof env.writeLine === "function");

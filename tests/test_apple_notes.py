@@ -100,7 +100,8 @@ def test_jxa_script_uses_a_persistent_plain_text_provenance_marker() -> None:
 
     assert "UpNote source:" in script
     assert "<!-- ${escapeHtml(marker)} -->" not in script
-    assert "collectImportedNotes(account, wantedMarkers, existingNotes, [])" in script
+    assert "collectImportedNotes(" in script
+    assert "payload.known_destination_ids" in script
     assert "Destination note was edited after import" in script
 
 
