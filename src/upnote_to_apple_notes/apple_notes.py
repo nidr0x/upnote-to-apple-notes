@@ -62,10 +62,13 @@ def build_jxa_payload(
                 entry["destination_id"] = dest_id
         notes_payload.append(entry)
 
-    return {
+    payload: dict[str, object] = {
         "account_name": account_name,
         "notes": notes_payload,
     }
+    if destination_ids:
+        payload["known_destination_ids"] = list(destination_ids.values())
+    return payload
 
 
 def _serialize_jxa_payload(payload: dict[str, object]) -> str:
