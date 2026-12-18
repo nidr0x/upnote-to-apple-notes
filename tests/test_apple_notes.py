@@ -50,6 +50,30 @@ def test_build_jxa_payload_includes_folder_path_and_provenance_marker_for_a_note
     }
 
 
+def test_build_jxa_payload_can_omit_source_footer(tmp_path: Path):
+    manifest = ExportManifest(
+        notes=[
+            ExportNoteRecord(
+                source_id=42,
+                title="Imported note",
+                notebook_path=["Work"],
+                tags=[],
+                created_at="2024-01-01T00:00:00Z",
+                updated_at="2024-01-02T00:00:00Z",
+                html_path=Path("notes") / "note-42.html",
+                raw_path=Path("raw") / "note-42.json",
+                fingerprint="abc123",
+                provenance_marker="upnote:42",
+            )
+        ],
+        counts={"notes": 1, "notebooks": 1},
+    )
+
+    payload = build_jxa_payload(manifest, tmp_path, include_source_footer=False)
+
+    assert payload["include_source_footer"] is False
+
+
 def test_build_jxa_payload_includes_empty_folder_path_for_root_note(tmp_path: Path):
     manifest = ExportManifest(
         notes=[

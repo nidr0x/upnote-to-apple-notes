@@ -35,6 +35,7 @@ def build_jxa_payload(
     export_root: Path,
     account_name: str | None = None,
     destination_ids: dict[str, str] | None = None,
+    include_source_footer: bool = True,
 ) -> dict[str, object]:
     def resolve_path(path: Path) -> str:
         return str(export_root / path) if not path.is_absolute() else str(path)
@@ -68,6 +69,8 @@ def build_jxa_payload(
     }
     if destination_ids:
         payload["known_destination_ids"] = list(destination_ids.values())
+    if not include_source_footer:
+        payload["include_source_footer"] = False
     return payload
 
 
