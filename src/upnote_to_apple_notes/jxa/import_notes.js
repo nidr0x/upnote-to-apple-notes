@@ -24,6 +24,19 @@ const MIME_BY_EXTENSION = {
   ".heic": "image/heic",
 };
 
+const ATTACHMENT_MIME_BY_EXTENSION = {
+  ".pdf": "application/pdf",
+  ".csv": "text/csv",
+  ".txt": "text/plain",
+  ".json": "application/json",
+  ".vcf": "text/vcard",
+  ".zip": "application/zip",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+};
+
 function createImporter(env) {
   const notesApp = env.notesApp;
 
@@ -155,7 +168,81 @@ function createImporter(env) {
     );
   }
 
-  function bodyWithMetadata(title, body, tags, marker) {
+  function embedInlineAttachments(html, attachmentPaths) {
+    if (!Array.isArray(attachmentPaths) || attachmentPaths.length === 0) {
+      return { html, remainingAttachmentPaths: [], embeddedAttachmentNames: [] };
+    }
+    const allowedByPath = {};
+    for (const candidate of attachmentPaths) {
+      allowedByPath[String(candidate)] = true;
+    }
+    const embeddedPaths = {};
+    const embeddedNames = [];
+
+    function tryEmbedObject(localPath) {
+      const mime = ATTACHMENT_MIME_BY_EXTENSION[extensionOf(localPath)] || "application/octet-stream";
+      try {
+        if (typeof env.fileSize === "function" && env.fileSize(localPath) > MAX_INLINE_IMAGE_BYTES) {
+          return null;
+        }
+        const b64 = env.readBase64(localPath);
+        if (!b64) {
+          return null;
+        }
+        embeddedPaths[localPath] = true;
+        const name = typeof env.pathBasename === "function" ? env.pathBasename(localPath) : localPath;
+        if (embeddedNames.indexOf(name) === -1) {
+          embeddedNames.push(name);
+        }
+        return `<object type="${mime}" data="data:${mime};base64,${b64}"></object>`;
+      } catch (_err) {
+        return null;
+      }
+    }
+
+    let updatedHtml = String(html).replace(
+      /<a\b[^>]*\bhref=(["'])(file:\/\/[^"']+)\1[^>]*>([\s\S]*?)<\/a>/gi,
+      function (fullMatch, _quote, fileUrl, innerHtml) {
+        let localPath;
+        try {
+          localPath = decodeURIComponent(fileUrl.replace(/^file:\/\//i, ""));
+        } catch (_err) {
+          return fullMatch;
+        }
+        if (!allowedByPath[localPath]) {
+          return fullMatch;
+        }
+        const objectTag = tryEmbedObject(localPath);
+        if (!objectTag) {
+          return fullMatch;
+        }
+        return `${innerHtml}<br>${objectTag}`;
+      }
+    );
+
+    const remainingAttachmentPaths = [];
+    for (const candidate of attachmentPaths) {
+      const pathStr = String(candidate);
+      if (embeddedPaths[pathStr]) {
+        continue;
+      }
+      const objectTag = tryEmbedObject(pathStr);
+      if (objectTag) {
+        const label = typeof env.pathBasename === "function" ? env.pathBasename(pathStr) : pathStr;
+        updatedHtml += `<p>${escapeHtml(label)}</p>${objectTag}`;
+      } else {
+        remainingAttachmentPaths.push(candidate);
+      }
+    }
+
+    return {
+      html: updatedHtml,
+      remainingAttachmentPaths,
+      embeddedAttachmentNames: embeddedNames,
+    };
+  }
+
+  function bodyWithMetadata(title, body, tags, marker, includeSourceFooter = true) {
     const trimmedTitle = String(title || "").trim();
     const plainBody = stripHtmlTags(body);
     const needsHeading = trimmedTitle.length > 0 && plainBody.indexOf(trimmedTitle) !== 0;
@@ -164,7 +251,10 @@ function createImporter(env) {
     const tagFooter = renderedTags.length > 0
       ? `<p>${renderedTags.map(escapeHtml).join(" ")}</p>`
       : "";
-    return `${heading}${body}${tagFooter}<p>UpNote source: ${escapeHtml(marker)}</p>`;
+    const sourceFooter = includeSourceFooter === false
+      ? ""
+      : `<p>UpNote source: ${escapeHtml(marker)}</p>`;
+    return `${heading}${body}${tagFooter}${sourceFooter}`;
   }
 
   function sourceMarker(body) {
@@ -550,6 +640,7 @@ function createImporter(env) {
     }
 
     const notes = payload.notes || [];
+    const includeSourceFooter = payload.include_source_footer !== false;
     const existingNotes = {};
     const wantedMarkers = {};
     let needsScan = false;
@@ -562,8 +653,10 @@ function createImporter(env) {
           continue;
         }
       }
-      wantedMarkers[note.marker] = true;
-      needsScan = true;
+      if (includeSourceFooter) {
+        wantedMarkers[note.marker] = true;
+        needsScan = true;
+      }
     }
 
     if (needsScan) {
@@ -584,7 +677,8 @@ function createImporter(env) {
       try {
         const rawHtml = env.readText(note.html_path);
         const embeddedHtml = embedInlineImages(rawHtml, note.inline_image_paths || []);
-        const body = bodyWithMetadata(note.title, embeddedHtml, note.tags, note.marker);
+        const attachmentEmbed = embedInlineAttachments(embeddedHtml, note.attachment_paths || []);
+        const body = bodyWithMetadata(note.title, attachmentEmbed.html, note.tags, note.marker, includeSourceFooter);
         const container = resolveContainer(account, folderPath);
         const creationDate = parseRequiredDate(note.created_at, "created_at", note.source_id);
         const modificationDate = parseRequiredDate(note.updated_at, "updated_at", note.source_id);
@@ -599,7 +693,8 @@ function createImporter(env) {
             notesApp.move(existing, { to: container });
           }
           existing.body = body;
-          const attachmentNames = ensureAttachments(existing, note.attachment_paths);
+          const ensuredNames = ensureAttachments(existing, attachmentEmbed.remainingAttachmentPaths);
+          const attachmentNames = attachmentEmbed.embeddedAttachmentNames.concat(ensuredNames);
           let dateWarning = null;
           try {
             existing.modificationDate = modificationDate;
@@ -625,9 +720,10 @@ function createImporter(env) {
             at: container,
             withProperties: { name: note.title, body, creationDate, modificationDate },
           });
-          const attachmentNames = ensureAttachments(created, note.attachment_paths);
+          const ensuredNames = ensureAttachments(created, attachmentEmbed.remainingAttachmentPaths);
+          const attachmentNames = attachmentEmbed.embeddedAttachmentNames.concat(ensuredNames);
           let dateWarning = null;
-          if (attachmentNames.length > 0) {
+          if (ensuredNames.length > 0) {
             try {
               created.modificationDate = modificationDate;
             } catch (dateError) {

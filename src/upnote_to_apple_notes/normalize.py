@@ -234,9 +234,10 @@ def _resolve_file_id_source(
         if rel is None:
             return None
         subdir = url_match.group(1)
-        candidate = source_root / subdir / rel
-        if candidate.is_file():
-            return candidate, Path(subdir) / rel
+        for candidate_dir in (subdir, "files", "blob_storage", "images"):
+            candidate = source_root / candidate_dir / rel
+            if candidate.is_file():
+                return candidate, Path(subdir) / rel
         return None
 
     rel = _safe_relative_asset(mapped)
@@ -274,8 +275,14 @@ def _rewrite_asset_urls(
         relative_path = Path(subdir) / rel
         exported_path = export_root / "assets" / relative_path
 
-        source_candidate = source_root / relative_path if source_root is not None else None
-        if source_candidate is not None and source_candidate.is_file():
+        source_candidate: Path | None = None
+        if source_root is not None:
+            for candidate_dir in (subdir, "images", "files", "blob_storage"):
+                candidate = source_root / candidate_dir / rel
+                if candidate.is_file():
+                    source_candidate = candidate
+                    break
+        if source_candidate is not None:
             exported_path = _copy_referenced_asset(
                 source_candidate, export_root, relative_path, copied_destinations
             )
@@ -289,7 +296,7 @@ def _rewrite_asset_urls(
         else:
             if exported_path not in attachment_paths:
                 attachment_paths.append(exported_path)
-        return exported_path.as_uri()
+        return exported_path.resolve().as_uri()
 
     return (
         LOCAL_ASSET_URL.sub(replace, html),

@@ -321,6 +321,46 @@ console.log(JSON.stringify({
     assert [line["type"] for line in data["lines"]] == ["note_result", "done"]
 
 
+def test_jxa_runtime_embeds_pdf_attachments_as_base64_object() -> None:
+    harness = _mock_harness_prefix() + """
+const { importer, account } = makeMockEnv(
+  [{ id: "f-notes", name: "Notes", notes: [] }],
+  {
+    "/tmp/note-pdf.html": '<p>See <a href="file:///tmp/doc.pdf">doc.pdf</a></p>',
+    "/tmp/doc.pdf": "PDFDATA",
+  }
+);
+
+const res = importer.runPayload({
+  account_name: "iCloud",
+  notes: [
+    {
+      source_id: "n-pdf",
+      title: "PDF Note",
+      folder: [],
+      html_path: "/tmp/note-pdf.html",
+      created_at: "2024-01-01T00:00:00Z",
+      updated_at: "2024-01-05T12:00:00Z",
+      tags: [],
+      marker: "upnote:n-pdf",
+      attachment_paths: ["/tmp/doc.pdf"],
+    },
+  ],
+});
+
+const createdNote = account.defaultFolder()._notes[0];
+console.log(JSON.stringify({
+  res,
+  savedBody: createdNote._state.body,
+  savedAttachments: createdNote._state.attachments,
+}));
+"""
+    data = _run_node_harness(harness)
+    assert data["res"]["notes"][0]["attachment_names"] == ["doc.pdf"]
+    assert '<object type="application/pdf" data="data:application/pdf;base64,UERGREFUQQ=="></object>' in data["savedBody"]
+    assert data["savedAttachments"] == []
+
+
 def test_jxa_script_parses_cleanly_with_osacompile() -> None:
     osacompile = shutil.which("osacompile")
     if not osacompile:

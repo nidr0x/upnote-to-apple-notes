@@ -333,3 +333,24 @@ def test_note_fingerprint_changes_when_attachment_content_changes(tmp_path: Path
     m2 = write_export_tree(ExtractionResult(notebooks=[], notes=[note]), tmp_path / "e2", source_root)
 
     assert m1.notes[0].fingerprint != m2.notes[0].fingerprint
+
+
+def test_write_export_tree_resolves_files_urls_stored_in_images_dir(tmp_path: Path) -> None:
+    source_root = tmp_path / "upnote"
+    (source_root / "images").mkdir(parents=True)
+    (source_root / "images" / "doc.pdf").write_bytes(b"%PDF-1.4")
+
+    note = NoteRecord(
+        source_id="n-pdf",
+        notebook_id=None,
+        title="PDF Note",
+        raw_content='<a href="http://localhost:9425/files/doc.pdf">doc.pdf</a>',
+        created_at="2024-01-01T00:00:00Z",
+        updated_at="2024-01-02T00:00:00Z",
+    )
+
+    manifest = write_export_tree(ExtractionResult(notebooks=[], notes=[note]), tmp_path / "export", source_root)
+    exported = manifest.notes[0]
+
+    assert [p.name for p in exported.attachment_paths] == ["doc.pdf"]
+    assert not manifest.assets.missing_references

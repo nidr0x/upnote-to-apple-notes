@@ -217,6 +217,7 @@ def run_import(
     *,
     timeout_seconds: float = 120.0,
     max_retries: int = 2,
+    include_source_footer: bool = True,
 ) -> int:
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
@@ -319,6 +320,7 @@ def run_import(
                     export_root,
                     account_name,
                     destination_ids=destination_ids,
+                    include_source_footer=include_source_footer,
                 )
                 try:
                     result = run_jxa_import(script_path, payload)
@@ -367,6 +369,7 @@ def run_import(
                         export_root,
                         account_name,
                         destination_ids=destination_ids,
+                        include_source_footer=include_source_footer,
                     )
 
                     def on_note(outcome: dict[str, object]) -> None:
@@ -792,6 +795,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         timeout_seconds=args.timeout,
         max_retries=args.retries,
+        include_source_footer=not args.no_source_footer,
     )
 
 
@@ -805,6 +809,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         timeout_seconds=args.timeout,
         max_retries=args.retries,
+        include_source_footer=not args.no_source_footer,
     )
 
 
@@ -871,6 +876,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         canary_ids,
         timeout_seconds=args.timeout,
         max_retries=args.retries,
+        include_source_footer=not args.no_source_footer,
     )
     if result != 0:
         return result
@@ -897,6 +903,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             all_source_ids,
             timeout_seconds=args.timeout,
             max_retries=args.retries,
+            include_source_footer=not args.no_source_footer,
         )
         if result != 0:
             return result
@@ -988,6 +995,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     import_parser.add_argument("--account", help="Exact Apple Notes account name")
     import_parser.add_argument("--batch-size", type=_positive_integer, default=50)
+    import_parser.add_argument(
+        "--no-source-footer",
+        action="store_true",
+        help="Omit the visible 'UpNote source: upnote:<id>' footer from imported notes",
+    )
     _add_jxa_reliability_args(import_parser)
     import_parser.set_defaults(func=cmd_import)
 
@@ -995,6 +1007,11 @@ def build_parser() -> argparse.ArgumentParser:
     resume_parser.add_argument("--export-root", type=Path, required=True)
     resume_parser.add_argument("--account", help="Exact Apple Notes account name")
     resume_parser.add_argument("--batch-size", type=_positive_integer, default=50)
+    resume_parser.add_argument(
+        "--no-source-footer",
+        action="store_true",
+        help="Omit the visible 'UpNote source: upnote:<id>' footer from imported notes",
+    )
     _add_jxa_reliability_args(resume_parser)
     resume_parser.set_defaults(func=cmd_resume)
 
@@ -1026,6 +1043,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate this many notes before importing the remainder",
     )
     migrate_parser.add_argument("--spaces-as-folders", action="store_true")
+    migrate_parser.add_argument(
+        "--no-source-footer",
+        action="store_true",
+        help="Omit the visible 'UpNote source: upnote:<id>' footer from imported notes",
+    )
     _add_jxa_reliability_args(migrate_parser)
     migrate_parser.set_defaults(func=cmd_migrate)
 
